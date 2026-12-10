@@ -153,7 +153,7 @@ chamados profile update --service 53 --interested 1         # padrões do perfil
 chamados open -d "Não consigo acessar as bibliotecas virtuais"
 ```
 
-- **Serviço e interessado:** `53` é o número do serviço no SUAP (o mesmo de `/centralservicos/abrir_chamado/53/`) e `--interested` é o id do vínculo da pessoa interessada, que o formulário do SUAP exige. Podem vir do perfil (`profile update --service/--interested`) ou ser passados no comando (`chamados open 53 --interested 1 ...`), e o que vier no comando prevalece.
+- **Serviço e interessado:** `53` é o número do serviço no SUAP (o mesmo de `/centralservicos/abrir_chamado/53/`) e `--interested` é a pessoa interessada, que o formulário do SUAP exige: matrícula ou nome (resolvidos pela busca de pessoas do SUAP, a mesma de `chamados pessoa`) ou `id:<n>` com o id do vínculo. Como a busca do SUAP é aproximada, um número só escolhe quem tem exatamente essa matrícula; qualquer outro número continua valendo como id do vínculo, como antes. Quando a busca resolve, o `open` mostra a linha `Interessado: <nome> (id do vínculo <n>)`. Podem vir do perfil (`profile update --service/--interested`) ou ser passados no comando (`chamados open 53 --interested 2080883 ...`), e o que vier no comando prevalece.
 - **Campus e centro de atendimento:** por padrão o do perfil; sem isso, o campus do usuário e o único centro disponível (se houver vários, o comando lista as opções e pede `--center`).
 - **Texto de várias linhas e entrada padrão:** `-d` aceita texto com quebras de linha. Com `-d -`, ou sem `-d`, a descrição é lida da entrada padrão: `cat descricao.txt | chamados open` (no PowerShell: `Get-Content descricao.txt | chamados open`).
 - **Anexos:** `-a arquivo.pdf` (repetível, no máximo 3). O SUAP só aceita `xlsx`, `xls`, `csv`, `docx`, `doc`, `pdf`, `jpg`, `jpeg` e `png`; o comando recusa outros tipos antes de enviar. O serviço precisa permitir anexos.
@@ -320,6 +320,7 @@ chamados tag add 559298 moodle rede                      # nome (ou parte dele) 
 chamados tag remove 559298 moodle
 chamados interested add 559298 2080883 "Ana Souza"       # matrícula ou nome
 chamados interested remove 559298 2080883
+chamados pessoa 2080883                                  # id do vínculo e nome (matrícula ou nome)
 ```
 
 Como nos outros comandos, o `chamados` abre o formulário do SUAP, preenche o que você escolheu e o envia de volta, então valem as regras de permissão do SUAP (por exemplo, `assign` só para o responsável pelo grupo, e nunca para si mesmo: para isso use `assume`). Pessoas, tags e centros são escolhidos pelas palavras que você conhece: valor exato, nome inteiro ou um pedaço que só uma opção contenha; se não achar ou houver mais de uma, o comando lista as opções em vez de adivinhar.
@@ -328,6 +329,7 @@ Como nos outros comandos, o `chamados` abre o formulário do SUAP, preenche o qu
 - **`reclassify`**: informe ao menos um entre `--servico`, `--campus` e `--centro`; o que não for informado fica como está (o campus padrão é o do chamado e o centro atual é mantido enquanto o SUAP o oferecer para o novo serviço/campus; senão, escolha com `--centro`). O SUAP recusa quando nada muda e volta o chamado para "Aberto". Não existe "prioridade" na Central de Serviços: trocar o serviço é por aqui.
 - **`tag`**: as tags oferecidas dependem da área dos grupos de atendimento do seu usuário.
 - **`interested`**: a busca de pessoas é a do próprio SUAP (matrícula ou nome); para remover, vale a matrícula, o nome ou o id do usuário.
+- **`pessoa`**: mostra, para uma matrícula ou nome, o id do vínculo (o valor que o SUAP usa como interessado) e o nome, uma pessoa por linha. Usa o formulário de abertura do serviço padrão do perfil (ou `--servico`).
 
 ### Acompanhar mudanças (`watch`)
 
