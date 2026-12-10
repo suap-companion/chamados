@@ -135,19 +135,22 @@ impl WatchEvent {
             .id()
             .parse::<u64>()
             .map_or_else(|_| json!(self.id()), |number| json!(number));
-        let mut object = json!({"time": time, "event": self.kind(), "id": id});
+        let mut object = serde_json::Map::new();
+        object.insert("time".to_owned(), json!(time));
+        object.insert("event".to_owned(), json!(self.kind()));
+        object.insert("id".to_owned(), id);
         let details = match self {
             Self::New {
                 status, subject, ..
-            } => json!({"status": status, "subject": subject}),
-            Self::Status { from, to, .. } => json!({"from": from, "to": to}),
-            Self::Left { status, .. } => json!({"status": status}),
-            Self::Message { date, text, .. } => json!({"date": date, "text": text}),
+            } => vec![("status", json!(status)), ("subject", json!(subject))],
+            Self::Status { from, to, .. } => vec![("from", json!(from)), ("to", json!(to))],
+            Self::Left { status, .. } => vec![("status", json!(status))],
+            Self::Message { date, text, .. } => vec![("date", json!(date)), ("text", json!(text))],
         };
-        if let (Some(object), Some(details)) = (object.as_object_mut(), details.as_object()) {
-            object.extend(details.clone());
+        for (key, value) in details {
+            object.insert(key.to_owned(), value);
         }
-        object
+        Value::Object(object)
     }
 }
 
