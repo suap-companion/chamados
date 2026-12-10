@@ -188,6 +188,15 @@ enum Command {
         #[command(subcommand)]
         command: InterestedCommand,
     },
+    /// Busca pessoas no SUAP por matrícula ou nome e mostra o id do vínculo (o valor que o
+    /// formulário do SUAP usa como interessado) e o nome.
+    Pessoa {
+        /// Matrícula ou nome (ou parte dele).
+        termo: String,
+        /// Serviço cujo formulário de abertura faz a busca; por padrão, o do perfil.
+        #[arg(long)]
+        servico: Option<u64>,
+    },
     /// Reabre um chamado resolvido (situação "Reaberto"), com o motivo.
     Reopen(MessageArgs),
     /// Fecha um chamado resolvido (situação "Fechado"); o interessado pode avaliar o atendimento.
@@ -342,7 +351,7 @@ struct ProfileArgs {
     /// Serviço padrão do `open` neste perfil.
     #[arg(long)]
     service: Option<u64>,
-    /// Interessado padrão do `open` neste perfil (id do vínculo).
+    /// Interessado padrão do `open` neste perfil (matrícula, nome ou `id:<n>`; veja `open --interested`).
     #[arg(long)]
     interested: Option<String>,
     /// Campus padrão do `open` neste perfil.
@@ -717,7 +726,9 @@ struct OpenArgs {
     /// Centro de atendimento (id); por padrão, o do perfil ou o único disponível para o campus.
     #[arg(long)]
     center: Option<String>,
-    /// Interessado (id do vínculo no SUAP); por padrão, o do perfil. O formulário do SUAP exige este campo.
+    /// Interessado: matrícula ou nome (resolvidos pela busca do SUAP, como em `chamados pessoa`) ou
+    /// `id:<n>` para o id do vínculo; um número que a busca não encontra é usado como id do vínculo.
+    /// Por padrão, o do perfil. O formulário do SUAP exige este campo.
     #[arg(long)]
     interested: Option<String>,
     /// Título local do chamado (uma linha), guardado só nesta máquina; também vale `chamados title`.
@@ -965,6 +976,7 @@ fn dispatch(
         }
         Some(Command::Tag { command }) => tag(paths, command, out),
         Some(Command::Interested { command }) => interested(paths, command, out),
+        Some(Command::Pessoa { termo, servico }) => pessoa(paths, &termo, servico, out),
         Some(Command::Reopen(args)) => reopen(paths, args, input, out),
         Some(Command::Close {
             id,
@@ -1673,6 +1685,80 @@ fn tag(paths: &AppPaths, command: TagCommand, out: &mut dyn Write) -> Result<(),
         }
     };
     writeln!(out, "Chamado #{id}: tags {done}: {}.", names.join(", "))?;
+    Ok(())
+}
+
+/// Turns what was given as the interested person into the SUAP "vínculo" id, plus who SUAP's person
+/// search says it is. `id:<n>` is taken as is; anything else goes through the search (registration
+/// number or name). A plain number the search does not find (or a form without the search) is kept
+/// as a vínculo id, as before.
+async fn resolve_interested(
+    client: &SuapClient,
+    service: u64,
+    wanted: &str,
+) -> Result<(String, Option<String>), Box<dyn Error>> {
+    let wanted = wanted.trim();
+    if let Some(id) = wanted.strip_prefix("id:") {
+        return Ok((id.trim().to_owned(), None));
+    }
+    let numeric = wanted.chars().all(|c| c.is_ascii_digit());
+    match chamados_core::manage::search_people(client, service, wanted).await {
+        Ok(found) => choose_interested(&found, wanted, numeric),
+        Err(_) if numeric => Ok((wanted.to_owned(), None)),
+        Err(error) => Err(explain(error)),
+    }
+}
+
+/// Picks the interested person among the search results for `wanted` (see `resolve_interested`).
+/// SUAP's search is fuzzy, so a number only picks the person whose registration number it is
+/// exactly; any other number is kept as a vínculo id.
+fn choose_interested(
+    found: &[chamados_core::Choice],
+    wanted: &str,
+    numeric: bool,
+) -> Result<(String, Option<String>), Box<dyn Error>> {
+    let chosen = if numeric {
+        let tags = [format!("(Mat. {wanted})"), format!("({wanted})")];
+        let owners: Vec<_> = found
+            .iter()
+            .filter(|person| tags.iter().any(|tag| person.label.contains(tag.as_str())))
+            .collect();
+        let [owner] = owners[..] else {
+            return Ok((wanted.to_owned(), None));
+        };
+        owner
+    } else {
+        match found {
+            [only] => only,
+            _ => chamados_core::pick_choice(found, wanted, "pessoa").map_err(explain)?,
+        }
+    };
+    let label = format!("{} (id do vínculo {})", chosen.label, chosen.value);
+    Ok((chosen.value.clone(), Some(label)))
+}
+
+fn pessoa(
+    paths: &AppPaths,
+    termo: &str,
+    servico: Option<u64>,
+    out: &mut dyn Write,
+) -> Result<(), Box<dyn Error>> {
+    let config = profile_config(paths)?;
+    let service = servico
+        .or(config.open.service)
+        .ok_or("serviço não informado: passe --servico ou defina o padrão do perfil (profile update --service)")?;
+    let (runtime, client) = connect(paths)?;
+    let found = runtime
+        .block_on(chamados_core::manage::search_people(
+            &client, service, termo,
+        ))
+        .map_err(explain)?;
+    if found.is_empty() {
+        writeln!(out, "Nenhuma pessoa encontrada para \"{termo}\".")?;
+    }
+    for person in found {
+        writeln!(out, "{}	{}", person.value, person.label)?;
+    }
     Ok(())
 }
 
@@ -2735,31 +2821,32 @@ fn open(
     let config = profile_config(paths)?;
     let defaults = &config.open;
     let service_id = args.service.or(defaults.service).ok_or("serviço não informado: passe o número ou defina o padrão do perfil (profile update --service)")?;
-    let interested = args.interested.or_else(|| defaults.interested.clone());
-    if interested.is_none() {
+    let Some(wanted) = args.interested.or_else(|| defaults.interested.clone()) else {
         return Err("interessado não informado: use --interested ou defina o padrão do perfil (profile update --interested)".into());
-    }
+    };
     let local_title = args.title.as_deref().map(validate_title).transpose()?;
     let mut titles = TitleStore::open(paths.titles_file())?;
     let description = match args.ai {
         Some(instruction) => ai_text(paths, None, DraftKind::Describe, &instruction, input, out)?,
         None => read_text(args.description, input)?,
     };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let client = SuapClient::open(paths, &config)?;
+    let (interested, resolved) =
+        runtime.block_on(resolve_interested(&client, service_id, &wanted))?;
     let ticket = NewTicket {
         service_id,
         description,
         campus: args.campus.or_else(|| defaults.campus.clone()),
         center: args.center.or_else(|| defaults.center.clone()),
-        interested,
+        interested: Some(interested),
         extra_fields: args.fields,
         copy_email: !args.no_email_copy,
         attachments: read_attachments(&args.attach, &mut std::io::empty())?,
     };
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let client = SuapClient::open(paths, &config)?;
     let source = SuapTicketSource::new(&client, TicketQueue::Support);
     let id = runtime
         .block_on(source.open_ticket(&ticket))
@@ -2768,6 +2855,9 @@ fn open(
         .base_url()
         .join(&format!("centralservicos/chamado/{id}/"))?;
     writeln!(out, "Chamado #{id} aberto: {url}")?;
+    if let Some(person) = resolved {
+        writeln!(out, "Interessado: {person}")?;
+    }
 
     if let Some(local_title) = local_title {
         let saved = titles
@@ -4559,8 +4649,9 @@ Chamado #8 não estava arquivado.
 
     /// Commands without free text. A new command must be added to one of the two lists, which forces
     /// a decision about RS-02 (and a test for it) whenever a command is created.
-    const NON_TEXT_COMMANDS: [&str; 22] = [
+    const NON_TEXT_COMMANDS: [&str; 23] = [
         "sync",
+        "pessoa",
         "snooze",
         "unsnooze",
         "export",
@@ -6996,6 +7087,134 @@ segredo-que-vai-no-qr
         let (code, _, _) = run_args(&["open", "-d", "x", "--no-email-copy"], &paths);
         assert_eq!(code, 0);
         assert!(!posted_body(&runtime, &server).contains("enviar_copia_email"));
+    }
+
+    /// Mock SUAP whose "open ticket" form for service 7 has the person search, answering `people`.
+    fn search_setup(people: &str) -> (TempDir, AppPaths, tokio::runtime::Runtime, MockServer) {
+        let (dir, paths) = paths();
+        let (runtime, server) = bare_server();
+        let uri = server.uri();
+        let init = [
+            "profile",
+            "init",
+            "--base-url",
+            &uri,
+            "--service",
+            "7",
+            "--campus",
+            "2",
+            "--center",
+            "3",
+        ];
+        assert_eq!(run_args(&init, &paths).0, 0);
+        let form = format!("{OPEN_FORM}<script>control: '{{\"x\": 1}}'</script>");
+        let ok = |body: &str| ResponseTemplate::new(200).set_body_string(body.to_owned());
+        let page = "/centralservicos/abrir_chamado/7/";
+        mount_text(&runtime, &server, "GET", page, ok(&form));
+        mount_text(&runtime, &server, "POST", page, ok("Número do chamado: 99"));
+        mount_text(&runtime, &server, "GET", "/json/comum/vinculo/", ok(people));
+        (dir, paths, runtime, server)
+    }
+
+    const ANA: &str =
+        r#"{"items": [{"id": 2, "html": "<dd class=\"title\">Ana (Mat. 2080883)</dd>"}]}"#;
+    const TWO: &str = r#"{"items": [{"id": 2, "html": "<dd class=\"title\">Ana (Mat. 2080883)</dd>"}, {"id": 3, "html": "<dd class=\"title\">Ana Maria (Mat. 2080884)</dd>"}]}"#;
+
+    #[test]
+    fn open_finds_the_interested_by_registration_number_or_name() {
+        let (_dir, paths, runtime, server) = search_setup(ANA);
+        let (code, out, err) = run_args(&["open", "-d", "x", "--interested", "2080883"], &paths);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(
+            out.ends_with(
+                "Interessado: Ana (Mat. 2080883) (id do vínculo 2)
+"
+            ),
+            "{out}"
+        );
+        assert!(posted_body(&runtime, &server).contains("interessado=2&"));
+        let (code, out, _) = run_args(&["open", "-d", "x", "--interested", "ana"], &paths);
+        assert_eq!(code, 0);
+        assert!(out.contains("(id do vínculo 2)"), "{out}");
+    }
+
+    #[test]
+    fn open_takes_id_prefix_and_unknown_numbers_as_link_ids() {
+        let (_dir, paths, runtime, server) = search_setup(r#"{"items": []}"#);
+        let (code, out, _) = run_args(&["open", "-d", "x", "--interested", "id: 38349"], &paths);
+        assert_eq!(code, 0);
+        assert!(!out.contains("Interessado:"));
+        assert!(posted_body(&runtime, &server).contains("interessado=38349&"));
+        let (_dir, paths, runtime, server) = search_setup(r#"{"items": []}"#);
+        let (code, _, _) = run_args(&["open", "-d", "x", "--interested", "38349"], &paths);
+        assert_eq!(code, 0);
+        assert!(posted_body(&runtime, &server).contains("interessado=38349&"));
+        let (code, _, err) = run_args(&["open", "-d", "x", "--interested", "zé"], &paths);
+        assert_eq!(code, 1);
+        assert!(err.contains("there is no pessoa to choose from"), "{err}");
+    }
+
+    #[test]
+    fn open_reports_ambiguous_names_and_forms_without_the_search() {
+        let (_dir, paths, _runtime, _server) = search_setup(TWO);
+        let (code, _, err) = run_args(&["open", "-d", "x", "--interested", "ana"], &paths);
+        assert_eq!(code, 1);
+        assert!(err.contains("2080884"), "{err}");
+        let (code, out, _) = run_args(&["open", "-d", "x", "--interested", "maria"], &paths);
+        assert_eq!(code, 0);
+        assert!(out.contains("(id do vínculo 3)"), "{out}");
+        // SUAP's search is fuzzy: a number picks only the person with that registration number.
+        let (code, out, _) = run_args(&["open", "-d", "x", "--interested", "2080884"], &paths);
+        assert_eq!(code, 0);
+        assert!(
+            out.contains("Ana Maria (Mat. 2080884) (id do vínculo 3)"),
+            "{out}"
+        );
+        let (code, out, _) = run_args(&["open", "-d", "x", "--interested", "38349"], &paths);
+        assert_eq!(code, 0);
+        assert!(!out.contains("Interessado:"), "{out}");
+        // The usual test form has no search: a name fails, a number is kept as the link id.
+        let (_dir, paths, _runtime, _server) = open_setup();
+        let (code, _, err) = run_args(&["open", "-d", "x", "--interested", "ana"], &paths);
+        assert_eq!(code, 1);
+        assert!(err.contains("no person search"), "{err}");
+    }
+
+    #[test]
+    fn pessoa_lists_link_ids_and_names() {
+        let (_dir, paths, _runtime, _server) = search_setup(TWO);
+        let (code, out, err) = run_args(&["pessoa", "ana"], &paths);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            "2	Ana (Mat. 2080883)
+3	Ana Maria (Mat. 2080884)
+"
+        );
+        let (code, out, _) = run_args(&["pessoa", "ana", "--servico", "7"], &paths);
+        assert_eq!((code, out.lines().count()), (0, 2));
+        let (_dir, paths, _runtime, _server) = search_setup(r#"{"items": []}"#);
+        let (code, out, _) = run_args(&["pessoa", "zé"], &paths);
+        assert_eq!(
+            (code, out.as_str()),
+            (
+                0,
+                "Nenhuma pessoa encontrada para \"zé\".
+"
+            )
+        );
+        let (_dir, paths, _runtime, _server) = open_setup();
+        let (code, _, err) = run_args(&["pessoa", "ana"], &paths);
+        assert_eq!(code, 1);
+        assert!(err.contains("no person search"), "{err}");
+        let (_dir, bare) = self::paths();
+        run_args(
+            &["profile", "init", "--base-url", "http://127.0.0.1:9"],
+            &bare,
+        );
+        let (code, _, err) = run_args(&["pessoa", "ana"], &bare);
+        assert_eq!(code, 1);
+        assert!(err.contains("serviço não informado"), "{err}");
     }
 
     #[test]
