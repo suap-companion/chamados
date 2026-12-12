@@ -88,6 +88,16 @@ cargo run -p chamados-cli -- login --username seu_usuario
 
 Após o login, apenas os cookies de sessão são salvos em `session.cookies`.
 
+**Autenticação em duas etapas (MFA).** Se a conta tem MFA ativo, passe o código do autenticador (6 dígitos) com `--codigo` ou pela variável `SUAP_AUTH_CODE`. Sem o código, em um terminal interativo o `login` pergunta "Código de verificação (MFA):"; fora do terminal, termina com erro dizendo para usar `chamados login --codigo NNNNNN`.
+
+```bash
+chamados login --username seu_usuario --codigo 123456
+```
+
+Antes de enviar a senha, o `login` pergunta ao SUAP (pelos mesmos endpoints da página de login) se o usuário precisa de código ou de captcha. Nesses casos ele para sem enviar a senha, então a tentativa não conta para o bloqueio da conta. **Captcha**: depois de tentativas sem sucesso, o SUAP passa a exigir captcha, e a CLI não o resolve. Entre uma vez pelo navegador e depois repita `chamados login`.
+
+Com MFA, a renovação automática da sessão (abaixo) não consegue refazer o login sozinha: ela mostra o erro pedindo `chamados login --codigo` e não tenta de novo.
+
 > A partir da v0.8.1 a sessão é gravada no formato `cookie_store::serde` (JSON). Sessões salvas por versões anteriores não são compatíveis: são descartadas ao abrir e basta rodar `chamados login` de novo.
 
 ### Listar chamados
