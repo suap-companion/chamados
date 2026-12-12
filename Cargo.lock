@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "chamados-app"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "chamados-assist",
  "chamados-core",
@@ -576,14 +576,14 @@ dependencies = [
 
 [[package]]
 name = "chamados-assist"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "chamados-core",
 ]
 
 [[package]]
 name = "chamados-cli"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "chamados-app",
  "chamados-core",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "chamados-core"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "scraper",
  "serde",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "chamados-mobile"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "chamados-app",
  "chamados-assist",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "chamados-sync"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "chamados-core",
  "serde",
@@ -3026,8 +3026,8 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "suap-core"
-version = "0.2.0"
-source = "git+https://github.com/suap-companion/suap-kit?tag=v0.2.0#144be32c9b533afa7394c68955d7841e91b065e3"
+version = "0.3.0"
+source = "git+https://github.com/suap-companion/suap-kit?tag=v0.3.0#9f45de9c39a494e975fa3c43ab44cae2bcfd6a0c"
 dependencies = [
  "cookie_store 0.21.1",
  "directories",
@@ -3043,8 +3043,8 @@ dependencies = [
 
 [[package]]
 name = "suap-rag"
-version = "0.2.0"
-source = "git+https://github.com/suap-companion/suap-kit?tag=v0.2.0#144be32c9b533afa7394c68955d7841e91b065e3"
+version = "0.3.0"
+source = "git+https://github.com/suap-companion/suap-kit?tag=v0.3.0#9f45de9c39a494e975fa3c43ab44cae2bcfd6a0c"
 dependencies = [
  "pdf-extract",
  "rusqlite",
@@ -3053,8 +3053,8 @@ dependencies = [
 
 [[package]]
 name = "suap-sync"
-version = "0.2.0"
-source = "git+https://github.com/suap-companion/suap-kit?tag=v0.2.0#144be32c9b533afa7394c68955d7841e91b065e3"
+version = "0.3.0"
+source = "git+https://github.com/suap-companion/suap-kit?tag=v0.3.0#9f45de9c39a494e975fa3c43ab44cae2bcfd6a0c"
 dependencies = [
  "apple-native-keyring-store",
  "argon2",

@@ -84,10 +84,16 @@ enum Command {
     /// Informa se a sessão salva do perfil ainda é válida.
     SessionStatus,
     /// Autentica no SUAP usando a senha da variável de ambiente `SUAP_PASSWORD`.
+    ///
+    /// Com autenticação em duas etapas (MFA) ativa na conta, informe o código do autenticador com
+    /// `--codigo` (ou `SUAP_AUTH_CODE`); no terminal, sem o código, ele é perguntado.
     Login {
         /// Usuário do SUAP; se omitido, usa o `username` da configuração local.
         #[arg(long)]
         username: Option<String>,
+        /// Código de verificação do autenticador (MFA), com 6 dígitos.
+        #[arg(long, env = "SUAP_AUTH_CODE", hide_env_values = true)]
+        codigo: Option<String>,
     },
     /// Lista os chamados do SUAP usando a sessão salva por `login`, com filtros, busca e páginas.
     List(Box<ListArgs>),
@@ -937,7 +943,9 @@ fn dispatch(
             ProfileCommand::List { json } => profile_list(paths, json, style, out),
         },
         Some(Command::SessionStatus) => session_status(paths, out),
-        Some(Command::Login { username }) => login(paths, username, password, out),
+        Some(Command::Login { username, codigo }) => {
+            login(paths, (username, codigo), password, prompt, out)
+        }
         Some(Command::List(args)) => list(paths, *args, &cli.fuso, style, out),
         Some(Command::Show { id, json, notas }) => show(paths, id, (json, notas), &cli.fuso, out),
         Some(Command::Watch(args)) => watch(paths, &args, out),
@@ -1274,8 +1282,9 @@ fn session_status(paths: &AppPaths, out: &mut dyn Write) -> Result<(), Box<dyn E
 
 fn login(
     paths: &AppPaths,
-    username: Option<String>,
+    (username, code): (Option<String>, Option<String>),
     password: Option<String>,
+    prompt: &mut dyn Prompt,
     out: &mut dyn Write,
 ) -> Result<(), Box<dyn Error>> {
     let config = profile_config(paths)?;
@@ -1290,7 +1299,16 @@ fn login(
         .enable_all()
         .build()?;
     let client = SuapClient::open(paths, &config)?;
-    runtime.block_on(client.login(&username, &password))?;
+    let attempt =
+        |code: Option<&str>| runtime.block_on(client.login_with_code(&username, &password, code));
+    let result = match attempt(code.as_deref()) {
+        Err(SuapError::TwoFactorRequired) => match prompt.line("Código de verificação (MFA): ") {
+            Ok(typed) => attempt(Some(typed.trim())),
+            Err(_) => Err(SuapError::TwoFactorRequired),
+        },
+        other => other,
+    };
+    result.map_err(|error| login_error(error, config.base_url.as_str()))?;
     let (profile, session) = (paths.profile(), paths.session_file());
     let message = format!(
         "Login realizado como {username} (perfil {profile}). Sessão salva em {}",
@@ -1298,6 +1316,22 @@ fn login(
     );
     writeln!(out, "{message}")?;
     Ok(())
+}
+
+/// Explains, in Portuguese, why SUAP refused the login and what to do about it.
+fn login_error(error: SuapError, base_url: &str) -> Box<dyn Error> {
+    match error {
+        SuapError::TwoFactorRequired => "o SUAP pediu o código de verificação (MFA) desta conta: execute `chamados login --codigo NNNNNN` com o código do autenticador"
+            .into(),
+        SuapError::CaptchaRequired => format!(
+            "o SUAP exige captcha para este usuário (houve tentativas de login sem sucesso): entre uma vez pelo navegador em {base_url}accounts/login/ e repita `chamados login`"
+        )
+        .into(),
+        SuapError::AuthenticationFailed => {
+            "o SUAP recusou o login: confira o usuário, a senha e, com MFA, o código".into()
+        }
+        other => Box::new(other),
+    }
 }
 
 fn list(
@@ -3029,7 +3063,14 @@ fn relogin_and_retry(
         return Err(missing_for_relogin(have_password, have_username).into());
     };
     let _ = writeln!(err, "Sessão expirada: refazendo o login…");
-    login(paths, None, Some(secret.clone()), &mut std::io::sink())?;
+    let fresh = (None, None);
+    login(
+        paths,
+        fresh,
+        Some(secret.clone()),
+        &mut NoPrompt,
+        &mut std::io::sink(),
+    )?;
     let cli = Cli::try_parse_from(args)?;
     let Tee { inner, seen } = tee;
     let mut replay = std::io::Cursor::new(seen).chain(inner);
@@ -3476,8 +3517,129 @@ mod tests {
         run_args(&["profile", "init", "--base-url", &server.uri()], &paths);
         let (code, _, err) = run_login(&["login", "--username", "kelson"], &paths, Some("errada"));
         assert_eq!(code, 1);
-        assert!(err.contains("authentication failed"));
+        assert!(err.contains("recusou o login"));
         assert!(!paths.session_file().exists());
+    }
+
+    /// A SUAP whose login asks for the two-factor code (and, with `captcha`, also a captcha), and
+    /// accepts only `POST`s that carry `auth_code=654321`.
+    fn mfa_server(captcha: bool) -> (tokio::runtime::Runtime, MockServer) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            let answer = |ok: bool| {
+                ResponseTemplate::new(200).set_body_string(if ok { "OK" } else { "NOK" })
+            };
+            Mock::given(method("GET"))
+                .and(path("/comum/login_exige_captcha/kelson/"))
+                .respond_with(answer(captcha))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/comum/login_exige_duplo_fator/kelson/"))
+                .respond_with(answer(true))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/accounts/login/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(r#"<input name="csrfmiddlewaretoken" value="tok">"#),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_string_contains("auth_code=654321"))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", "/"))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            server
+        });
+        (runtime, server)
+    }
+
+    #[test]
+    fn login_sends_the_mfa_code_of_the_flag() {
+        let (_dir, paths) = paths();
+        let (_runtime, server) = mfa_server(false);
+        run_args(&["profile", "init", "--base-url", &server.uri()], &paths);
+        let args = ["login", "--username", "kelson", "--codigo", "654321"];
+        let (code, out, err) = run_login(&args, &paths, Some("segredo"));
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("Login realizado como kelson"));
+    }
+
+    #[test]
+    fn login_without_mfa_code_explains_how_to_send_it() {
+        let (_dir, paths) = paths();
+        let (_runtime, server) = mfa_server(false);
+        run_args(&["profile", "init", "--base-url", &server.uri()], &paths);
+        let (code, _, err) = run_login(&["login", "--username", "kelson"], &paths, Some("segredo"));
+        assert_eq!(code, 1);
+        assert!(err.contains("chamados login --codigo"), "{err}");
+        assert!(!paths.session_file().exists());
+    }
+
+    #[test]
+    fn login_asks_the_mfa_code_on_a_terminal() {
+        let (_dir, paths) = paths();
+        let (_runtime, server) = mfa_server(false);
+        run_args(&["profile", "init", "--base-url", &server.uri()], &paths);
+        let mut terminal = ScriptedTerminal {
+            id: " 654321 ".to_owned(),
+            secret: None,
+            asked: Vec::new(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            ["chamados", "login", "--username", "kelson"],
+            &paths,
+            Some("segredo".to_owned()),
+            &mut std::io::empty(),
+            &mut terminal,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(terminal.asked, ["Código de verificação (MFA): "]);
+    }
+
+    #[test]
+    fn login_reports_a_required_captcha() {
+        let (_dir, paths) = paths();
+        let (_runtime, server) = mfa_server(true);
+        run_args(&["profile", "init", "--base-url", &server.uri()], &paths);
+        let args = ["login", "--username", "kelson", "--codigo", "654321"];
+        let (code, _, err) = run_login(&args, &paths, Some("segredo"));
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("captcha") && err.contains("/accounts/login/"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn login_passes_other_errors_through() {
+        let (_dir, paths) = paths();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/accounts/login/"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("<form></form>"))
+                .mount(&server)
+                .await;
+            server
+        });
+        run_args(&["profile", "init", "--base-url", &server.uri()], &paths);
+        let (code, _, err) = run_login(&["login", "--username", "kelson"], &paths, Some("segredo"));
+        assert_eq!(code, 1);
+        assert!(err.contains("parsing"), "{err}");
     }
 
     fn mount_listing(
@@ -7601,7 +7763,7 @@ segredo-que-vai-no-qr
         );
         let (code, _, err) = run_login(&["list"], &paths, Some("errada"));
         assert_eq!(code, 1);
-        assert!(err.contains("authentication failed"), "{err}");
+        assert!(err.contains("recusou o login"), "{err}");
     }
 
     #[test]
